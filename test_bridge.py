@@ -6,7 +6,7 @@ from unittest.mock import patch
 import local_tools as tools
 from desktop import reserve
 import dispatch, bridge, asyncio
-import desktop, startup, accounts, quota
+import desktop, startup, accounts, quota, hub
 from types import SimpleNamespace
 from quiet import Unavailable
 
@@ -17,6 +17,8 @@ class Tests(unittest.TestCase):
         self.enterContext(patch.object(dispatch,"DB",Path(temp.name)/"unit.db"))
         self.enterContext(patch.object(accounts,"CONFIG",Path(temp.name)/"accounts.json"))
         accounts.save(2)
+        self.enterContext(patch.object(desktop,'ROOT',dispatch.DB.parent))
+        self.enterContext(patch.object(hub,"DB",dispatch.DB.with_name("mock-hub.db")))
 
     def test_cold_start_both_profiles(self):
         ids={}
@@ -213,6 +215,8 @@ class QuotaRouting(unittest.TestCase):
         self.enterContext(patch.object(dispatch,"DB",root/"db"))
         self.enterContext(patch.object(accounts,"CONFIG",root/"accounts.json"))
         accounts.save(2)
+        self.enterContext(patch.object(desktop,'ROOT',dispatch.DB.parent))
+        self.enterContext(patch.object(hub,"DB",dispatch.DB.with_name("mock-hub.db")))
 
     def data(self,cur=80,week=60,reset="重置时间：0:10"):
         from datetime import datetime
@@ -299,3 +303,77 @@ class QuotaRouting(unittest.TestCase):
         quota.store_reading(2,self.data())
         quota.after_send(2,uncertain=True)
         self.assertTrue(quota.routing_state(2)["refresh"])
+
+class GenerationTests(unittest.TestCase):
+    def run_views(self,frames,timeout=10):
+        ticks=iter(frames)
+        clock=[0]
+        def window(_):
+            t,busy,tag,answer=next(ticks)
+            clock[0]=t
+            return SimpleNamespace(busy=busy,queries=[tag],responses=[1],login=False,answer=lambda:answer)
+        with patch.object(desktop,"View",window),patch.object(desktop,"visible_text",return_value="pending"),patch.object(desktop.time,"monotonic",side_effect=lambda:clock[0]),patch.object(desktop.time,"sleep"),patch("builtins.print"):
+            return desktop.await_answer(None,["GB-match"],timeout,{})
+
+    def test_no_hard_generation_limit(self):
+        frames=[(t,True,"GB-match",None) for t in range(0,7201,5)]
+        frames.append((7202,False,"GB-match","result"))
+        self.assertEqual(self.run_views(frames),"result")
+
+    def test_stale_or_unrelated_window(self):
+        for busy,tag in [(True,"different"),(False,"GB-match")]:
+            with self.assertRaises(TimeoutError):
+                self.run_views([(0,True,"GB-match",None),(61,busy,tag,None),(122,busy,tag,None)])
+
+    def test_delayed_final_controls(self):
+        self.assertEqual(self.run_views([(t,True,"GB-match",None) for t in range(0,200,3)]+[(202,False,"GB-match",None),(235,False,"GB-match","abc")]),"abc")
+
+class HubTests(unittest.TestCase):
+    def setUp(self):
+        path=Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(hub,"DB",path/"queue.db"))
+        self.enterContext(patch.object(hub,"ENABLED",path/"test.enabled"))
+        self.enterContext(patch.object(hub,"OWNER",None))
+        hub.register()
+        hub.OWNER=None
+
+    def test_cross_client(self):
+        async def scenario():
+            ticket=hub.enqueue("batch",dict(tasks=["private-marker-303"]))
+            self.assertTrue(ticket.startswith("shared-"))
+            self.assertNotIn(b"private-marker-303",hub.DB.read_bytes())
+            with hub.database() as db:
+                hub.OWNER=hub.host(db)[1]
+            item=hub.claim()
+            self.assertIsNone(hub.claim())
+            with patch.object(bridge,"gemini_batch",return_value={"results":[{"answer":"abc"}]}):
+                await hub.execute(*item)
+            hub.OWNER=None
+            self.assertEqual((await bridge.gemini_result(ticket))["results"][0]["answer"],"abc")
+            with hub.database() as db:
+                db.execute("UPDATE work SET expires=0")
+            self.assertIn("error",hub.lookup(ticket))
+        asyncio.run(scenario())
+
+    def test_no_replay(self):
+        ticket=hub.enqueue("ask",dict(prompt="hi"))
+        hub.register()
+        self.assertIsNone(hub.claim())
+        self.assertEqual(hub.lookup(ticket)["state"],"interrupted")
+
+    def test_stop(self):
+        hub.ENABLED.touch()
+        hub.stop()
+        self.assertFalse(hub.ENABLED.exists())
+        self.assertTrue(hub.status()["stopping"])
+        self.assertIsNone(hub.enqueue("batch",{}))
+
+    def test_automatic_start(self):
+        with patch.object(hub.sys,"frozen",True,create=True),patch.object(hub,"status",side_effect=[{"online":False},{"online":True},{"online":True}]),patch.object(hub.subprocess,"Popen") as launch:
+            self.assertTrue(hub.enable()["online"])
+            self.assertEqual(hub.ENABLED.read_text("utf8"),str(Path(hub.sys.executable).resolve()))
+            launch.assert_called_once()
+        with patch.object(hub.subprocess,"Popen") as launch:
+            hub.ENABLED.write_text("a different installation","utf8")
+            hub.ensure()
+            launch.assert_not_called()

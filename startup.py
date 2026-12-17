@@ -24,7 +24,7 @@ def executable(app):
 def serial_launch(reserve):
     # Only serialise the brief launch phase, not chat generation.
     with ExitStack() as stack:
-        deadline=time.monotonic()+25
+        deadline=time.monotonic()+110
         while True:
             try:
                 stack.enter_context(reserve("startup"))
@@ -97,7 +97,7 @@ def launch(exe,profile,existing):
         except OSError as exc:
             raise Unavailable(f"Gemini 启动失败：{exc}") from exc
         targets.add(proc.pid)
-        deadline=time.monotonic()+18
+        deadline=time.monotonic()+100
         first=None
         while time.monotonic()<deadline:
             win32event.MsgWaitForMultipleObjects((),False,70,win32event.QS_ALLINPUT)

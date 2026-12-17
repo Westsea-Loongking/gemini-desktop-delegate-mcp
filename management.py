@@ -4,7 +4,7 @@ from typing import Any
 from mcp.server.fastmcp import Context
 from mcp import types
 from pydantic import BaseModel,Field
-import accounts,quota
+import accounts,quota,hub
 
 class Choice(BaseModel):
     total:int=Field(ge=1,description="账号总数。1 表示仅主账号，多账号请输入总数。")
@@ -45,6 +45,7 @@ async def monitor():
     while True:
         await asyncio.sleep(15)
         try:
+            if not hub.OWNER and hub.status()["online"]: continue
             if quota.schedule(claim=True):
                 await gemini_quota()
         except Exception:

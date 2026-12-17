@@ -12,5 +12,5 @@ def generate():
            "vscode.json":{"servers":{"gemini_bridge":{"type":"stdio",**cfg}}}}
     for name,body in files.items():
         (folder/name).write_text(json.dumps(body,ensure_ascii=False,indent=2),encoding="utf8")
-    (folder/"codex.toml").write_text("[mcp_servers.gemini_bridge]\n"+"\n".join(k+" = "+json.dumps(v,ensure_ascii=False) for k,v in cfg.items())+"\nstartup_timeout_sec = 45\ntool_timeout_sec = 1200\n",encoding="utf8")
+    (folder/"codex.toml").write_text("[mcp_servers.gemini_bridge]\n"+"\n".join(k+" = "+json.dumps(v,ensure_ascii=False) for k,v in cfg.items())+"\nstartup_timeout_sec = 45\ntool_timeout_sec = 86400\n",encoding="utf8")
     print("配置已生成，按说明合并到工作台。文件目录",DATA)

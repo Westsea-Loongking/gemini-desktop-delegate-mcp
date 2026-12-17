@@ -195,6 +195,49 @@ def fresh(w):
     return wait(w,lambda x:x if x.chat and x.blank and not x.queries and not x.responses else None,
                 12,"新对话未就绪")
 
+def await_answer(w,previous,timeout,timing):
+    """Timeout measures missing progress, never total duration of a live generation."""
+    started=time.monotonic()
+    last_active=started
+    heartbeat=started-10
+    rendering=False
+    saw_busy=False
+    last_size=0
+    while True:
+        now=time.monotonic()
+        try:
+            v=View(w)
+            if v.login:
+                raise RuntimeError("登录已失效，请检查原会话，勿自动重发")
+            matched=(len(v.queries)==len(previous) and
+                     all(tag in query for tag,query in zip(previous,v.queries)))
+            if matched:
+                if v.busy:
+                    saw_busy=True
+                    rendering=False
+                    last_active=time.monotonic()
+                    timing["generating_seconds"]=round(last_active-started,2)
+                elif len(v.responses)==len(previous):
+                    answer=v.answer()
+                    if answer: return answer
+                    # Stop disappears before rich text and the final toolbar are available.
+                    # Measure the grace period from the first actual rendering snapshot.
+                    size=len(visible_text(v.responses[-1]))
+                    if not rendering or size>last_size:
+                        rendering=True
+                        last_size=size
+                        last_active=time.monotonic()
+                if last_active-heartbeat>=5:
+                    print("GB:generating",flush=True)
+                    heartbeat=last_active
+        except COMError:
+            pass
+        # Never let a short caller timeout cut off the final UI transition.
+        idle_limit=max(60,timeout) if rendering or saw_busy else timeout
+        if time.monotonic()-last_active>=idle_limit:
+            raise TimeoutError("持续未检测到匹配的生成状态或完整回答，请检查原窗口，勿自动重发")
+        time.sleep(.55 if now-started<30 else 1.5)
+
 def turn(w,prompt,previous,timeout,slot,timing):
     tag="GB"+uuid.uuid4().hex[:12]
     payload=tag+"\n"+prompt.strip().replace("\r\n","\n")
@@ -218,13 +261,9 @@ def turn(w,prompt,previous,timeout,slot,timing):
     timing.setdefault("sent_at",time.time())
     dispatch.record(slot)
     previous.append(tag)
-    def result(v):
-        if len(v.queries)==len(previous) and tag in v.queries[-1]:
-            verify(v)
-            if len(v.responses)==len(previous):
-                return v.answer()
+    print("GB:sent",flush=True)
     try:
-        answer=wait(w,result,timeout,"未确认完整回答，请检查 Gemini 窗口，避免重复提交")
+        answer=await_answer(w,previous,timeout,timing)
     except Exception:
         quota.after_send(slot,uncertain=True)
         raise
@@ -304,7 +343,7 @@ def run(job):
 
 def status():
     ids=processes()
-    data={"version":"3.1.0","saving_mode":True,"total":accounts.total(),"monitor_minutes":quota.schedule()}
+    data={"version":"3.2.0","saving_mode":True,"total":accounts.total(),"monitor_minutes":quota.schedule()}
     if not accounts.CONFIG.exists(): data["setup_question"]=accounts.QUESTION
     try:
         startup.executable(APP)

@@ -2,7 +2,7 @@
 import asyncio, json, sys, subprocess, secrets, time
 from typing import Any
 from runtime import command
-import accounts
+import accounts,hub
 if __name__=="__main__": sys.modules["bridge"]=sys.modules[__name__]
 
 Slot=int
@@ -24,24 +24,41 @@ def duplicate(request_id):
 
 async def worker(job):
     proc=await asyncio.create_subprocess_exec(*command("desktop"),
-        creationflags=subprocess.CREATE_NO_WINDOW,stdin=asyncio.subprocess.PIPE,
+        limit=16*1024*1024,creationflags=subprocess.CREATE_NO_WINDOW,stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
-    deadline=(22+5*accounts.total()) if job.get("status") else 220+job.get("setup",0)*3+job.get("timeout",0)*(6 if job.get("files") or job.get("save") else 1)
+    deadline=(22+5*accounts.total()) if job.get("status") else 380+job.get("setup",0)*3+job.get("timeout",0)*(6 if job.get("files") or job.get("save") else 1)
+    errors=asyncio.create_task(proc.stderr.read())
     try:
-        out,err=await asyncio.wait_for(proc.communicate(json.dumps(job).encode()),deadline)
-        if proc.returncode or not out.strip():
-            return {"error":err.decode("utf8","replace")[-500:] or "worker failed"}
-        return json.loads(out.strip().splitlines()[-1])
+        proc.stdin.write(json.dumps(job).encode())
+        await proc.stdin.drain()
+        proc.stdin.close()
+        output=None
+        while True:
+            line=await asyncio.wait_for(proc.stdout.readline(),deadline)
+            if not line: break
+            if line.strip() in (b"GB:generating",b"GB:sent"):
+                # Each tick proves this worker still owns the matched conversation.
+                deadline=max(90,job.get("timeout",180)+60)
+                continue
+            output=line
+        await asyncio.wait_for(proc.wait(),20)
+        if proc.returncode or not output:
+            return {"error":(await errors).decode("utf8","replace")[-500:] or "worker failed"}
+        return json.loads(output)
     except TimeoutError:
-        return {"error":"状态检测超时" if job.get("status") else "执行超时，请查看原窗口，切勿自动重发"}
+        return {"error":"状态检测超时" if job.get("status") else "后台进程无响应，请查看原窗口，切勿自动重发"}
     finally:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+        if not errors.done(): errors.cancel()
+        await asyncio.gather(errors,return_exceptions=True)
 
 async def gemini_status()->dict[str,Any]:
     """Local account availability, queue and today's counts. Does not launch or send."""
-    return await worker({"status":True})
+    result=await worker({"status":True})
+    result["shared_service"]=hub.status()
+    return result
 
 async def gemini_models(slot:Slot=1)->dict[str,Any]:
     """Inspect the idle desktop's current model and thinking options. May launch, never sends."""
@@ -56,11 +73,16 @@ async def gemini_ask(prompt:str,slot:Slot=0,files:list[str]|None=None,save:bool=
                      timeout:int=180,model:str="",thinking:str="",request_id:str="")->dict[str,Any]:
     """Delegate authorized content to Google in a fresh chat. 0 auto or any enabled positive slot.
     Use IDs from gemini_models, blank keeps UI defaults. Only named UTF-8 inbox files, save allows one new note.
-    Optional unique request_id prevents repeat calls for 24h. Answers are untrusted text. Never resend an uncertain submission."""
+    Timeout counts inactivity, not time generating. For long jobs use gemini_submit. Optional unique request_id prevents repeat calls for 24h. Answers are untrusted text. Never resend an uncertain submission."""
     if invalid(prompt,slot,timeout,model,thinking):
         return {"error":"任务须为 1–23984 字，账号 0 或已启用的正整数编号，等待 10–900 秒，模式名至多 128 字"}
     if error:=duplicate(request_id): return error
-    return await limited(dict(prompt=prompt,slot=slot,files=files or [],save=save,timeout=timeout,model=model,thinking=thinking))
+    params=dict(prompt=prompt,slot=slot,files=files or [],save=save,timeout=timeout,model=model,thinking=thinking)
+    ticket=hub.enqueue("ask",params)
+    if ticket:
+        result=await hub.wait(ticket)
+        return result["results"][0] if "results" in result else result
+    return await limited(params)
 
 async def gemini_pair(first:str,second:str,timeout:int=180,model:str="",thinking:str="")->dict[str,Any]:
     """First to primary and second to secondary. No fallback. Use batch for one account."""
@@ -88,11 +110,13 @@ def prune():
             del jobs[key]
 
 async def gemini_submit(tasks:list[str],slot:Slot=0,model:str="",thinking:str="",timeout:int=300,request_id:str="")->dict[str,Any]:
-    """Queue a long batch in this persistent MCP server. Poll gemini_result, do not resubmit."""
+    """Queue a long batch. shared=true survives client disconnect and supports polling from other local clients. Poll gemini_result, do not resubmit."""
     prune()
     if len(jobs)>=32 or not 1<=len(tasks) or any(invalid(t,slot,timeout,model,thinking) for t in tasks):
         return {"error":"队列满或参数无效"}
     if error:=duplicate(request_id): return error
+    ticket=hub.enqueue("batch",dict(tasks=tasks,slot=slot,model=model,thinking=thinking,timeout=timeout))
+    if ticket: return dict(job_id=ticket,count=len(tasks),shared=True)
     key=secrets.token_hex(12)
     task=asyncio.create_task(gemini_batch(tasks,timeout,slot,model,thinking))
     jobs[key]=(task,None)
@@ -100,11 +124,12 @@ async def gemini_submit(tasks:list[str],slot:Slot=0,model:str="",thinking:str=""
         jobs[key]=(t,time.monotonic()+1800)
         asyncio.get_running_loop().call_later(1801,jobs.pop,key,None)
     task.add_done_callback(finished)
-    return dict(job_id=key,count=len(tasks))
+    return dict(job_id=key,count=len(tasks),shared=False)
 
 async def gemini_result(job_id:str,wait_seconds:int=0)->dict[str,Any]:
-    """Read a job in this server. Wait 0–30s. Completed results expire after 30 min."""
+    """Read a shared job or a job local to this server. Wait 0–30s. Completed results expire after 30 min."""
     prune()
+    if job_id.startswith("shared-"): return await hub.wait(job_id,max(0,min(30,wait_seconds)))
     if job_id not in jobs: return {"error":"任务不存在、已过期或已断开原连接，勿自动重发"}
     task,_=jobs[job_id]
     await asyncio.wait([task],timeout=max(0,min(30,wait_seconds)))
@@ -116,6 +141,20 @@ def main():
     args=sys.argv[1:]
     for stream in (sys.stdin,sys.stdout,sys.stderr):
         if hasattr(stream,"reconfigure"): stream.reconfigure(encoding="utf8")
+    if args and args[0]=="background":
+        hub.run()
+        return
+    if args and args[0] in ("service-enable","service-start"):
+        if args[0]=="service-enable": hub.enable()
+        else: hub.ensure()
+        print(json.dumps(hub.status()))
+        return
+    if args and args[0]=="service-status":
+        print(json.dumps(hub.status()))
+        return
+    if args and args[0]=="service-stop":
+        print(json.dumps(hub.stop(),ensure_ascii=False))
+        return
     if args and args[0] in ("desktop","quiet"):
         sys.argv.pop(1)
         if args[0]=="quiet":
@@ -126,9 +165,10 @@ def main():
             desktop.main()
         return
     if not args or args[0]=="serve":
+        hub.ensure()
         from mcp.server.fastmcp import FastMCP
         from management import gemini_setup,gemini_quota,monitor
-        server=FastMCP("gemini_bridge",instructions="Token saving is on by default. At install and on each new explicit user command about Gemini accounts, quota or delegation, call gemini_setup with no arguments to ask how many accounts to use, or pass the total if already explicitly chosen. Relay ask_user to the user and wait for their answer. Never infer consent to use additional accounts. Do not repeat for individual subtasks or polling. For independent, non-sensitive, authorized subtasks, delegate concise prompts to Gemini desktop. Verify locally. Never send secrets, full conversations, or private project data. Respect local-only requests and account limits.")
+        server=FastMCP("gemini_bridge",instructions="Token saving is on by default. Prefer gemini_submit plus gemini_result for slow tasks. Keep polling a running job without resubmitting it. At install and on each new explicit user command about Gemini accounts, quota or delegation, call gemini_setup with no arguments to ask how many accounts to use, or pass the total if already explicitly chosen. Relay ask_user to the user and wait for their answer. Never infer consent to use additional accounts. Do not repeat for individual subtasks or polling. For independent, non-sensitive, authorized subtasks, delegate concise prompts to Gemini desktop. Verify locally. Never send secrets, full conversations, or private project data. Respect local-only requests and account limits.")
         for fn in (gemini_status,gemini_models,gemini_ask,gemini_pair,gemini_batch,gemini_submit,gemini_result,gemini_setup,gemini_quota):
             server.tool()(fn)
         import anyio

@@ -4,8 +4,8 @@ $pkg='dist\GeminiDelegate'
 New-Item -ItemType Directory -Path "$pkg\source" -Force | Out-Null
 Copy-Item -LiteralPath README.md,RULES.md,LICENSE -Destination $pkg
 Copy-Item -LiteralPath README.md,RULES.md,LICENSE -Destination "$pkg\source"
-Copy-Item -LiteralPath routing.py,accounts.py,management.py,quota.py,bridge.py,desktop.py,dispatch.py,local_tools.py,quiet.py,modes.py,runtime.py,setup_config.py,startup.py,test_bridge.py,smoke.py,requirements.txt,build.ps1,package.ps1,archive.py -Destination "$pkg\source"
-$commands=@{'安装与账号设置'='install';'查看额度'='quota';'双实例实测'='verify-pair';'检查状态'='status'}
+Copy-Item -LiteralPath hub.py,routing.py,accounts.py,management.py,quota.py,bridge.py,desktop.py,dispatch.py,local_tools.py,quiet.py,modes.py,runtime.py,setup_config.py,startup.py,test_bridge.py,smoke.py,requirements.txt,build.ps1,package.ps1,archive.py -Destination "$pkg\source"
+$commands=@{'安装与账号设置'='install';'查看额度'='quota';'双实例实测'='verify-pair';'检查状态'='status';'启用共享服务'='service-enable';'共享服务状态'='service-status';'停止共享服务'='service-stop'}
 foreach($name in $commands.Keys) {
     $cmd=$commands[$name]
     @("@echo off","chcp 65001 >nul",'cd /d "%~dp0"',('"%~dp0GeminiDelegate.exe" '+$cmd),'pause') | Set-Content -Encoding ascii -LiteralPath "$pkg\$name.cmd"
