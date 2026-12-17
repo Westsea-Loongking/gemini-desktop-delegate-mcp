@@ -1,6 +1,6 @@
 # Gemini Delegate MCP 3.1 · Windows x64 便携版
 
-面向 Windows 交互式桌面的本地 stdio MCP 服务。使用已登录的 Gemini 桌面客户端，把独立文本任务分配到多个可用窗口，支持模型选择、异步批量、额度监控和按账号排队。项目独立开发，与 Google 无隶属关系。请遵守账号政策与服务限制。
+面向 Windows 交互式桌面的本地 stdio MCP 服务，解决Gemini AI套餐中反重力之外的Gemini桌面端额度难以利用的难题，将其废物利用，并入你使用的任何Harness。使用已登录的 Gemini 桌面客户端，把独立文本任务分配到多个可用窗口，支持模型选择、异步批量、额度监控和按账号排队。项目独立开发，与 Google 无隶属关系。请遵守账号政策与服务限制。
 
 [下载 Windows x64 便携版](https://github.com/Westsea-Loongking/gemini-desktop-delegate-mcp/releases/latest) · [GPL-3.0-only](LICENSE)
 
